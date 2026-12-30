@@ -24,7 +24,7 @@ import { CollapseSystem } from '../scene/CollapseSystem';
 import { FloorGridOverlay } from '../scene/FloorGridOverlay';
 import { OceanSystem } from '../scene/OceanSystem';
 import { RuinFoundation } from '../scene/RuinFoundation';
-import { SceneManager } from '../scene/SceneManager';
+import { SceneManager, type RenderMode } from '../scene/SceneManager';
 import { WeatherSystem } from '../scene/WeatherSystem';
 import type {
   BuildableType,
@@ -35,6 +35,7 @@ import type {
   TideState,
   ToolType,
 } from '../types/game';
+import { hideErrorBanner, showErrorBanner } from '../ui/ErrorBanner';
 import { HudController, type OverloadBadgeItem, type StressPillItem } from '../ui/HudController';
 
 export interface TidefallDebugHandle {
@@ -42,6 +43,8 @@ export interface TidefallDebugHandle {
     activeFloor: number;
     selectedTool: ToolType;
     stressViewOn: boolean;
+    renderMode: RenderMode | 'unavailable';
+    rendererInfo: string;
     resources: { wood: number; scrap: number; food: number; water: number };
     tide: TideState;
     collapseCount: number;
@@ -70,16 +73,16 @@ export class GameController {
   private readonly engine = new StructuralEngine();
   private readonly economy = new EconomyAndTide();
 
-  private readonly sceneMgr: SceneManager;
-  private readonly ocean = new OceanSystem();
-  private readonly weather = new WeatherSystem();
-  private readonly ruin = new RuinFoundation();
-  private readonly floorOverlay = new FloorGridOverlay();
-  private readonly collapseSystem = new CollapseSystem();
+  private sceneMgr: SceneManager | null = null;
+  private ocean: OceanSystem | null = null;
+  private weather: WeatherSystem | null = null;
+  private ruin: RuinFoundation | null = null;
+  private floorOverlay: FloorGridOverlay | null = null;
+  private collapseSystem: CollapseSystem | null = null;
   private readonly buildingsGroup = new THREE.Group();
 
   private readonly hud: HudController;
-  private readonly input: InputController;
+  private input: InputController | null = null;
 
   private readonly visuals = new Map<string, BuiltCellVisual>();
   private evalMap = new Map<string, StructuralNodeResult>();
@@ -96,16 +99,12 @@ export class GameController {
   private lastTime = 0;
   private elapsed = 0;
   private readonly tmpVec = new THREE.Vector3();
+  private canvas: HTMLCanvasElement;
 
-  constructor(private readonly canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
-    this.sceneMgr = new SceneManager(canvas);
-    this.sceneMgr.scene.add(this.ocean.group);
-    this.sceneMgr.scene.add(this.weather.group);
-    this.sceneMgr.scene.add(this.ruin.group);
-    this.sceneMgr.scene.add(this.buildingsGroup);
-    this.sceneMgr.scene.add(this.floorOverlay.group);
-    this.sceneMgr.scene.add(this.collapseSystem.group);
+  constructor(canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
+    this.canvas = canvas;
 
+    // 1. Mount HUD FIRST, completely decoupled from WebGL/Three.js initialization
     this.hud = new HudController(hudRoot, {
       onSelectFloor: (f) => this.setActiveFloor(f),
       onSelectTool: (t) => this.setTool(t),
@@ -115,30 +114,61 @@ export class GameController {
       onCancelPreview: () => this.clearPreview(),
     });
 
-    this.input = new InputController(canvas, this.sceneMgr.camera, {
-      getActiveFloor: () => this.activeFloor,
-      isDemolishMode: () => this.selectedTool === 'demolish',
-      getPlayerMeshRoots: () => Array.from(this.visuals.values()).map((v) => v.root),
-      onTapEmptyCell: (coord) => this.handleTapBuildCell(coord),
-      onTapDemolishCell: (key) => this.handleTapDemolishCell(key),
-      onTapMiss: () => this.clearPreview(),
-    });
-
-    this.rebuildAllVisuals();
     this.recomputeStructure();
     this.currentTide = this.economy.syncFloodState(this.world);
-    this.floorOverlay.setFloor(this.activeFloor);
-    this.refreshGridHints();
-
     this.hud.updateResources(this.economy.resources);
     this.hud.updateTide(this.currentTide);
     this.hud.updateToolSelection(this.selectedTool);
     this.hud.updateStressToggle(this.stressViewOn);
     this.syncFloorHud();
-    this.sceneMgr.focusFloor(this.activeFloor);
 
-    this.lastTime = performance.now();
-    this.loop(this.lastTime);
+    // 2. Safely initialize Three.js / WebGL world (auto-downgrades on SwiftShader/software GL)
+    try {
+      const sceneMgr = new SceneManager(canvas, {
+        onRuntimeError: (msg, detail) => showErrorBanner(msg, detail),
+        onContextLost: () =>
+          showErrorBanner('WebGL 上下文丢失，正在等待浏览器恢复…', '界面控制仍保持可用'),
+        onContextRestored: () => hideErrorBanner(),
+      });
+      this.sceneMgr = sceneMgr;
+      this.canvas = sceneMgr.canvas;
+
+      const isLite = sceneMgr.renderMode === 'lite';
+      this.ocean = new OceanSystem(isLite);
+      this.weather = new WeatherSystem(isLite);
+      this.ruin = new RuinFoundation();
+      this.floorOverlay = new FloorGridOverlay();
+      this.collapseSystem = new CollapseSystem();
+
+      sceneMgr.scene.add(this.ocean.group);
+      sceneMgr.scene.add(this.weather.group);
+      sceneMgr.scene.add(this.ruin.group);
+      sceneMgr.scene.add(this.buildingsGroup);
+      sceneMgr.scene.add(this.floorOverlay.group);
+      sceneMgr.scene.add(this.collapseSystem.group);
+
+      this.input = new InputController(sceneMgr.canvas, sceneMgr.camera, {
+        getActiveFloor: () => this.activeFloor,
+        isDemolishMode: () => this.selectedTool === 'demolish',
+        getPlayerMeshRoots: () => Array.from(this.visuals.values()).map((v) => v.root),
+        onTapEmptyCell: (coord) => this.handleTapBuildCell(coord),
+        onTapDemolishCell: (key) => this.handleTapDemolishCell(key),
+        onTapMiss: () => this.clearPreview(),
+      });
+
+      this.rebuildAllVisuals();
+      this.floorOverlay.setFloor(this.activeFloor);
+      this.refreshGridHints();
+      sceneMgr.focusFloor(this.activeFloor);
+
+      this.lastTime = performance.now();
+      this.loop(this.lastTime);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error('Failed to initialize 3D WebGL scene:', err);
+      this.sceneMgr = null;
+      showErrorBanner('3D 引擎初始化失败（当前环境不支持 WebGL2），界面控制仍可查看', detail);
+    }
   }
 
   private rebuildAllVisuals(): void {
@@ -154,6 +184,7 @@ export class GameController {
   }
 
   private spawnVisualForCell(key: string): void {
+    if (!this.sceneMgr) return;
     const cell = this.world.getCellByKey(key);
     if (!cell || cell.type === 'ruin') return;
     const visual = createBuiltCellVisual(cell, gridToWorld(cell.coord));
@@ -193,6 +224,7 @@ export class GameController {
   }
 
   private refreshGridHints(): void {
+    if (!this.floorOverlay) return;
     if (this.selectedTool === 'demolish') {
       this.floorOverlay.updateHints([], false);
       return;
@@ -209,9 +241,9 @@ export class GameController {
     if (floor === this.activeFloor) return;
     this.activeFloor = floor;
     this.clearPreview();
-    this.floorOverlay.setFloor(floor);
+    this.floorOverlay?.setFloor(floor);
     this.refreshGridHints();
-    this.sceneMgr.focusFloor(floor);
+    this.sceneMgr?.focusFloor(floor);
     this.syncFloorHud();
   }
 
@@ -232,6 +264,10 @@ export class GameController {
   }
 
   public resetCamera(): void {
+    if (!this.sceneMgr) {
+      this.hud.showToast('3D 视图不可用', 'warn');
+      return;
+    }
     this.sceneMgr.resetCamera(this.activeFloor);
     this.hud.showToast('视角已复位', 'info');
   }
@@ -243,7 +279,6 @@ export class GameController {
       return;
     }
 
-    // Second tap on the exact same preview cell directly confirms placement
     if (
       this.pendingPreview &&
       this.pendingPreview.tool === this.selectedTool &&
@@ -306,7 +341,7 @@ export class GameController {
     this.clearPreview();
     this.pendingPreview = preview;
 
-    if (preview.tool !== 'demolish' && preview.evaluation) {
+    if (this.sceneMgr && preview.tool !== 'demolish' && preview.evaluation) {
       const mesh = createHoloPreviewGroup(
         preview.tool,
         preview.evaluation.previewTone,
@@ -414,7 +449,7 @@ export class GameController {
         visual.stressBox.visible = false;
         visual.stressFill.visible = false;
         visual.floodRing.visible = false;
-        this.collapseSystem.launch(visual.root, idx * 0.15);
+        this.collapseSystem?.launch(visual.root, idx * 0.15);
       }
       this.collapseCount++;
     });
@@ -422,7 +457,7 @@ export class GameController {
     this.updateScaffolds();
     this.recomputeStructure();
     this.refreshGridHints();
-    this.sceneMgr.triggerShake(fromDemolish && nonDemolished === 0 ? 0.12 : 0.28);
+    this.sceneMgr?.triggerShake(fromDemolish && nonDemolished === 0 ? 0.12 : 0.28);
 
     if (fromDemolish && nonDemolished > 0) {
       this.hud.showToast(`拆除承重节点，引发 ${nonDemolished} 处连锁坍塌！`, 'warn');
@@ -434,6 +469,9 @@ export class GameController {
   }
 
   private projectWorld(wx: number, wy: number, wz: number): ScreenProjection {
+    if (!this.sceneMgr) {
+      return { x: 0, y: 0, visible: false };
+    }
     this.tmpVec.set(wx, wy, wz);
     this.tmpVec.project(this.sceneMgr.camera);
     const rect = this.canvas.getBoundingClientRect();
@@ -451,10 +489,12 @@ export class GameController {
         activeFloor: this.activeFloor,
         selectedTool: this.selectedTool,
         stressViewOn: this.stressViewOn,
+        renderMode: this.sceneMgr ? this.sceneMgr.renderMode : 'unavailable',
+        rendererInfo: this.sceneMgr ? this.sceneMgr.rendererInfo : 'unavailable',
         resources: { ...this.economy.resources },
         tide: { ...this.currentTide },
         collapseCount: this.collapseCount,
-        fallingDebrisCount: this.collapseSystem.getActiveCount(),
+        fallingDebrisCount: this.collapseSystem ? this.collapseSystem.getActiveCount() : 0,
         preview: this.pendingPreview ? { ...this.pendingPreview } : null,
         cells: this.world.getAllCells().map((c) => {
           const ev = this.evalMap.get(c.key);
@@ -508,11 +548,14 @@ export class GameController {
 
   private loop = (now: number): void => {
     this.rafId = requestAnimationFrame(this.loop);
+    if (!this.sceneMgr || !this.ocean || !this.weather || !this.ruin || !this.floorOverlay || !this.collapseSystem) {
+      return;
+    }
+
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
     this.elapsed += dt;
 
-    // 1. Tide, weather, and resource production tick
     const econ = this.economy.update(dt, this.world);
     this.currentTide = econ.tide;
     this.hud.updateTide(this.currentTide);
@@ -521,10 +564,8 @@ export class GameController {
     }
     this.hud.tickToast(dt);
 
-    // 2. Overload 5-second countdown & cascade collapse
     this.tickOverloads(dt);
 
-    // 3. Animate 3D environment & physics debris
     this.ocean.update(dt, this.elapsed, this.currentTide.waterY);
     this.weather.update(dt, this.currentTide.weather);
     this.ruin.update(this.elapsed, this.ocean);
@@ -536,7 +577,6 @@ export class GameController {
       this.previewMesh.position.y = wp.y + 0.04 + Math.sin(this.elapsed * 5.0) * 0.035;
     }
 
-    // 4. Update building pop-in animations, stress overlays, and projected badges
     const overloadItems: OverloadBadgeItem[] = [];
     const stressPills: StressPillItem[] = [];
     const demolishKey =
@@ -546,7 +586,6 @@ export class GameController {
       const visual = this.visuals.get(cell.key);
       if (!visual) continue;
 
-      // Pop-in spring scale for newly built modules
       const age = this.elapsed - cell.placedAt;
       if (age < 0.24 && cell.placedAt > 0) {
         const t = age / 0.24;
@@ -597,18 +636,17 @@ export class GameController {
       this.hud.updatePreviewPopover(null, null);
     }
 
-    // 5. Camera & render
     this.sceneMgr.update(dt, this.elapsed);
     this.sceneMgr.render();
   };
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
-    this.input.dispose();
-    this.ocean.dispose();
-    this.weather.dispose();
-    this.floorOverlay.dispose();
-    this.sceneMgr.dispose();
+    this.input?.dispose();
+    this.ocean?.dispose();
+    this.weather?.dispose();
+    this.floorOverlay?.dispose();
+    this.sceneMgr?.dispose();
   }
 }
 

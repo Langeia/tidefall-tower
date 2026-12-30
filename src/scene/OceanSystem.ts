@@ -24,8 +24,9 @@ export class OceanSystem {
 
   private currentWaterY = 0;
 
-  constructor() {
-    this.oceanGeo = new THREE.PlaneGeometry(116, 116, 56, 56);
+  constructor(lite = false) {
+    const segs = lite ? 32 : 56;
+    this.oceanGeo = new THREE.PlaneGeometry(116, 116, segs, segs);
     this.oceanGeo.rotateX(-Math.PI / 2);
 
     const pos = this.oceanGeo.attributes.position as THREE.BufferAttribute;

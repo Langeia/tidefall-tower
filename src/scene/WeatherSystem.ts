@@ -6,13 +6,14 @@ export class WeatherSystem {
   private readonly lineSegments: THREE.LineSegments;
   private readonly positions: Float32Array;
   private readonly speeds: Float32Array;
-  private readonly count = 180;
+  private readonly count: number;
   private readonly radius = 24;
   private readonly topY = 26;
   private readonly bottomY = -1;
   private readonly mat: THREE.LineBasicMaterial;
 
-  constructor() {
+  constructor(lite = false) {
+    this.count = lite ? 90 : 180;
     this.positions = new Float32Array(this.count * 6);
     this.speeds = new Float32Array(this.count);
 

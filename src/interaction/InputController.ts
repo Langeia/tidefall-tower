@@ -36,9 +36,18 @@ export class InputController {
     this.canvas.addEventListener('pointermove', this.handlePointerMove, { passive: true });
     this.canvas.addEventListener('pointerup', this.handlePointerUp, { passive: true });
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel, { passive: true });
+    this.canvas.addEventListener('contextmenu', this.handleContextMenu);
   }
 
+  private handleContextMenu = (e: Event): void => {
+    e.preventDefault();
+  };
+
   private handlePointerDown = (e: PointerEvent): void => {
+    // Only treat primary mouse button (left-click) or touch/pen as tap/build input
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
     this.activePointers.set(e.pointerId, {
       startX: e.clientX,
       startY: e.clientY,
@@ -59,6 +68,9 @@ export class InputController {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse' && e.button !== 0) {
+      return;
+    }
     const track = this.activePointers.get(e.pointerId);
     this.activePointers.delete(e.pointerId);
 
@@ -135,5 +147,6 @@ export class InputController {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
+    this.canvas.removeEventListener('contextmenu', this.handleContextMenu);
   }
 }

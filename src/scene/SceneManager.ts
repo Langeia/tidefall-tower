@@ -1,12 +1,24 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { floorBaseY, PALETTE } from '../config/constants';
+import { probeWebGLCapabilities } from './webglSupport';
+
+export type RenderMode = 'standard' | 'lite';
+
+export interface SceneManagerOptions {
+  onRuntimeError?: (message: string, detail?: string) => void;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+}
 
 export class SceneManager {
+  public canvas: HTMLCanvasElement;
   public readonly renderer: THREE.WebGLRenderer;
   public readonly scene: THREE.Scene;
   public readonly camera: THREE.PerspectiveCamera;
   public readonly controls: OrbitControls;
+  public renderMode: RenderMode;
+  public readonly rendererInfo: string;
 
   private readonly defaultCamPos = new THREE.Vector3(19.5, 17.8, 22.8);
   private readonly defaultTarget = new THREE.Vector3(0.15, 2.85, 0.1);
@@ -16,35 +28,44 @@ export class SceneManager {
 
   private shakeIntensity = 0;
   private readonly appliedShake = new THREE.Vector3();
-  private readonly ambientWarmLights: { light: THREE.PointLight; baseIntensity: number; phase: number }[] = [];
-  private moonLight!: THREE.DirectionalLight;
+  private readonly ambientWarmLights: {
+    light: THREE.PointLight;
+    baseIntensity: number;
+    phase: number;
+  }[] = [];
+  private moonLight?: THREE.DirectionalLight;
+  private contextLost = false;
+  private renderErrorReported = false;
+  private readonly options: SceneManagerOptions;
 
-  constructor(private readonly canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+  constructor(canvas: HTMLCanvasElement, options: SceneManagerOptions = {}) {
+    this.canvas = canvas;
+    this.options = options;
+
+    const probe = probeWebGLCapabilities();
+    this.rendererInfo = probe.rendererInfo;
+
+    const created = this.initRendererSafe(canvas, probe.isSoftware);
+    this.canvas = created.canvas;
+    this.renderer = created.renderer;
+    this.renderMode = created.mode;
+
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(PALETTE.fog);
     this.scene.fog = new THREE.FogExp2(PALETTE.fog, 0.0145);
 
-    const width = Math.max(1, canvas.clientWidth || window.innerWidth);
-    const height = Math.max(1, canvas.clientHeight || window.innerHeight);
+    const width = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.canvas.clientHeight || window.innerHeight);
     this.renderer.setSize(width, height, false);
 
     this.camera = new THREE.PerspectiveCamera(42, width / height, 0.3, 180);
     this.applyAspectAwareDefaultPose(width / height);
     this.camera.position.copy(this.defaultCamPos);
 
-    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls = new OrbitControls(this.camera, this.canvas);
     this.controls.target.copy(this.defaultTarget);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
@@ -55,6 +76,11 @@ export class SceneManager {
     this.controls.maxDistance = 42.0;
     this.controls.rotateSpeed = 0.72;
     this.controls.zoomSpeed = 0.85;
+    this.controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: THREE.MOUSE.ROTATE,
+    };
     this.controls.touches = {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_ROTATE,
@@ -64,11 +90,104 @@ export class SceneManager {
     });
     this.controls.update();
 
-    this.buildSkyDome();
-    this.buildLights();
-    this.buildDistantSilhouettes();
+    try {
+      this.buildSkyDome();
+    } catch (err) {
+      console.warn('Sky dome initialization skipped:', err);
+    }
+
+    try {
+      this.buildLights();
+    } catch (err) {
+      console.warn('Falling back to basic lights:', err);
+      this.buildLiteLights();
+    }
+
+    try {
+      this.buildDistantSilhouettes();
+    } catch (err) {
+      console.warn('Distant silhouettes skipped:', err);
+    }
 
     window.addEventListener('resize', this.handleResize);
+  }
+
+  private replaceCanvasClone(oldCanvas: HTMLCanvasElement): HTMLCanvasElement {
+    const fresh = document.createElement('canvas');
+    fresh.id = oldCanvas.id;
+    fresh.className = oldCanvas.className;
+    const ariaLabel = oldCanvas.getAttribute('aria-label');
+    if (ariaLabel) fresh.setAttribute('aria-label', ariaLabel);
+    if (oldCanvas.parentNode) {
+      oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+    }
+    return fresh;
+  }
+
+  private createRenderer(targetCanvas: HTMLCanvasElement, mode: RenderMode): THREE.WebGLRenderer {
+    const isLite = mode === 'lite';
+    const renderer = new THREE.WebGLRenderer({
+      canvas: targetCanvas,
+      antialias: !isLite,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+    });
+
+    if (isLite) {
+      renderer.setPixelRatio(1);
+      renderer.toneMapping = THREE.NoToneMapping;
+      renderer.shadowMap.enabled = false;
+    } else {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.18;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    }
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    return renderer;
+  }
+
+  private initRendererSafe(
+    initialCanvas: HTMLCanvasElement,
+    preferLite: boolean
+  ): { canvas: HTMLCanvasElement; renderer: THREE.WebGLRenderer; mode: RenderMode } {
+    if (!preferLite) {
+      try {
+        const renderer = this.createRenderer(initialCanvas, 'standard');
+        return { canvas: initialCanvas, renderer, mode: 'standard' };
+      } catch (err) {
+        console.warn('Standard WebGLRenderer init failed, retrying in lite mode:', err);
+        const swapped = this.replaceCanvasClone(initialCanvas);
+        const renderer = this.createRenderer(swapped, 'lite');
+        return { canvas: swapped, renderer, mode: 'lite' };
+      }
+    }
+
+    const renderer = this.createRenderer(initialCanvas, 'lite');
+    return { canvas: initialCanvas, renderer, mode: 'lite' };
+  }
+
+  private downgradeRuntimeToLite(): void {
+    if (this.renderMode === 'lite') return;
+    this.renderMode = 'lite';
+    try {
+      this.renderer.shadowMap.enabled = false;
+      this.renderer.setPixelRatio(1);
+      this.renderer.toneMapping = THREE.NoToneMapping;
+      if (this.moonLight) {
+        this.moonLight.castShadow = false;
+      }
+      for (const item of this.ambientWarmLights) {
+        this.scene.remove(item.light);
+      }
+      this.ambientWarmLights.length = 0;
+    } catch {
+      // Ignore cleanup errors during downgrade
+    }
   }
 
   private buildSkyDome(): void {
@@ -89,7 +208,6 @@ export class SceneManager {
       } else {
         tmp.copy(mid).lerp(zenith, (t - 0.25) / 0.75);
       }
-      // Subtle horizon moonlight band behind the tower
       const z = pos.getZ(i);
       if (t < 0.3 && z < 0) {
         const glowAmt = (1 - t / 0.3) * Math.min(1, -z / 80) * 0.45;
@@ -110,7 +228,6 @@ export class SceneManager {
     const dome = new THREE.Mesh(geo, mat);
     this.scene.add(dome);
 
-    // Pale moon disc behind storm clouds
     const moon = new THREE.Mesh(
       new THREE.CircleGeometry(3.8, 16),
       new THREE.MeshBasicMaterial({
@@ -125,12 +242,26 @@ export class SceneManager {
     this.scene.add(moon);
   }
 
+  private buildLiteLights(): void {
+    const hemi = new THREE.HemisphereLight(0x94bfd1, 0x243640, 1.35);
+    this.scene.add(hemi);
+
+    const key = new THREE.DirectionalLight(0xe5eff5, 1.65);
+    key.position.set(14, 24, 16);
+    key.castShadow = false;
+    this.scene.add(key);
+    this.moonLight = key;
+  }
+
   private buildLights(): void {
-    // Cold storm ambient hemisphere light
+    if (this.renderMode === 'lite') {
+      this.buildLiteLights();
+      return;
+    }
+
     const hemi = new THREE.HemisphereLight(0x7ca7b8, 0x16242b, 0.95);
     this.scene.add(hemi);
 
-    // Cold moonlight directional light with soft shadow frustum
     this.moonLight = new THREE.DirectionalLight(0xb9dbe8, 1.55);
     this.moonLight.position.set(-16, 26, -14);
     this.moonLight.castShadow = true;
@@ -145,19 +276,16 @@ export class SceneManager {
     this.moonLight.shadow.bias = -0.0005;
     this.scene.add(this.moonLight);
 
-    // Cool front-right rim fill so Low-Poly facets read clearly on mobile screens
     const rim = new THREE.DirectionalLight(0x6c9eb0, 0.65);
     rim.position.set(18, 11, 16);
     this.scene.add(rim);
 
-    // Warm amber accent lights anchored around the concrete ruin & outpost
     this.registerWarmLight(new THREE.Vector3(2.8, 3.6, 3.1), 0xffad45, 11, 8.2, 0.0);
     this.registerWarmLight(new THREE.Vector3(-2.6, 5.4, 2.2), 0xff9f38, 12, 9.5, 2.1);
     this.registerWarmLight(new THREE.Vector3(1.5, 6.4, -1.6), 0xffbc5c, 13, 10.5, 4.3);
   }
 
   private applyAspectAwareDefaultPose(aspect: number): void {
-    // Pull camera back on narrow mobile portrait screens so ruin, dock, boats, and cantilevers fit cleanly
     const portraitScale = aspect < 0.72 ? Math.min(1.42, 0.72 / Math.max(0.38, aspect)) : 1.0;
     this.defaultCamPos.set(14.8 * portraitScale, 13.8 * portraitScale, 17.5 * portraitScale);
     this.defaultTarget.set(0.3, 3.1, 0.15);
@@ -178,7 +306,6 @@ export class SceneManager {
   }
 
   private buildDistantSilhouettes(): void {
-    // Distant sunken skyscraper spires poking out of fog for atmospheric depth
     const mat = new THREE.MeshStandardMaterial({
       color: 0x16262f,
       roughness: 0.95,
@@ -200,6 +327,19 @@ export class SceneManager {
     }
   }
 
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.options.onContextLost?.();
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    this.renderErrorReported = false;
+    this.options.onContextRestored?.();
+    this.render();
+  };
+
   public focusFloor(floor: number): void {
     this.desiredTargetY = Math.max(2.6, Math.min(10.5, floorBaseY(floor) + 0.5));
   }
@@ -215,11 +355,9 @@ export class SceneManager {
   }
 
   public update(dt: number, elapsed: number): void {
-    // Undo previous frame's camera shake before OrbitControls updates
     this.camera.position.sub(this.appliedShake);
     this.appliedShake.set(0, 0, 0);
 
-    // Smooth target Y lerp for floor switching
     this.controls.target.y += (this.desiredTargetY - this.controls.target.y) * Math.min(1, dt * 5.0);
 
     if (this.isTransitioningReset) {
@@ -234,7 +372,6 @@ export class SceneManager {
 
     this.controls.update();
 
-    // Re-apply subtle damped camera shake as temporary offset
     if (this.shakeIntensity > 0.002) {
       this.appliedShake.set(
         (Math.random() - 0.5) * 2 * this.shakeIntensity,
@@ -247,25 +384,51 @@ export class SceneManager {
       this.shakeIntensity = 0;
     }
 
-    // Subtle warm lamp flicker
-    for (const item of this.ambientWarmLights) {
-      const flicker =
-        1.0 +
-        Math.sin(elapsed * 5.3 + item.phase) * 0.055 +
-        Math.sin(elapsed * 11.7 + item.phase * 1.8) * 0.025;
-      item.light.intensity = item.baseIntensity * flicker;
+    if (this.renderMode === 'standard') {
+      for (const item of this.ambientWarmLights) {
+        const flicker =
+          1.0 +
+          Math.sin(elapsed * 5.3 + item.phase) * 0.055 +
+          Math.sin(elapsed * 11.7 + item.phase * 1.8) * 0.025;
+        item.light.intensity = item.baseIntensity * flicker;
+      }
     }
   }
 
   public render(): void {
-    this.renderer.render(this.scene, this.camera);
+    if (this.contextLost) return;
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } catch (err) {
+      if (this.renderMode === 'standard') {
+        console.warn('Frame render failed in standard mode, downgrading to lite:', err);
+        this.downgradeRuntimeToLite();
+        try {
+          this.renderer.render(this.scene, this.camera);
+          return;
+        } catch (retryErr) {
+          this.reportRenderErrorOnce(retryErr);
+          return;
+        }
+      }
+      this.reportRenderErrorOnce(err);
+    }
+  }
+
+  private reportRenderErrorOnce(err: unknown): void {
+    if (this.renderErrorReported) return;
+    this.renderErrorReported = true;
+    const detail = err instanceof Error ? err.message : String(err);
+    this.options.onRuntimeError?.('3D 渲染帧异常，已保留界面控制', detail);
   }
 
   public handleResize = (): void => {
     const parent = this.canvas.parentElement;
     const width = Math.max(1, parent ? parent.clientWidth : window.innerWidth);
     const height = Math.max(1, parent ? parent.clientHeight : window.innerHeight);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(
+      this.renderMode === 'lite' ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    );
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
     this.applyAspectAwareDefaultPose(width / height);
@@ -274,6 +437,8 @@ export class SceneManager {
 
   public dispose(): void {
     window.removeEventListener('resize', this.handleResize);
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.controls.dispose();
     this.renderer.dispose();
   }
