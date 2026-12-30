@@ -7,6 +7,7 @@ export interface GridCoord {
 export type BuildingType =
   | 'ruin'
   | 'platform'
+  | 'ladder'
   | 'strut'
   | 'shack'
   | 'container'
@@ -19,6 +20,19 @@ export type ToolType = BuildableType | 'demolish';
 export type StressLevel = 'safe' | 'warning' | 'overload';
 
 export type CardinalDir = 'px' | 'nx' | 'pz' | 'nz';
+
+export type ConstructionStatus = 'constructing' | 'completed';
+
+export type SurvivorRole = 'builder' | 'sailor' | 'engineer';
+
+export type SurvivorState =
+  | 'idle'
+  | 'moving_to_build'
+  | 'building'
+  | 'moving_to_work'
+  | 'working'
+  | 'fleeing'
+  | 'falling';
 
 export interface ResourcePool {
   wood: number;
@@ -39,6 +53,10 @@ export interface BuildingSpec {
   maxLoad: number;
   canSupportAbove: boolean;
   isStrut?: boolean;
+  isLadder?: boolean;
+  buildTime: number;
+  popCapBonus?: number;
+  workerSlots?: number;
   production?: Partial<ResourcePool>;
   accentColor: string;
   heightRatio: number;
@@ -53,6 +71,11 @@ export interface GridCell {
   overloadTimer: number;
   flooded: boolean;
   placedAt: number;
+  status: ConstructionStatus;
+  progress: number;
+  hasLadder?: boolean;
+  reachable: boolean;
+  completedAt?: number;
 }
 
 export interface StructuralNodeResult {
@@ -78,6 +101,7 @@ export interface PlacementEvaluation {
   projectedStressRatio: number;
   strutAnchorDir?: CardinalDir;
   affordable?: boolean;
+  ladderUpgradeKey?: string;
 }
 
 export type WeatherKind = 'storm' | 'rain' | 'mist';
@@ -97,10 +121,28 @@ export interface PendingPreview {
   tool: ToolType;
   evaluation?: PlacementEvaluation;
   demolishKey?: string;
+  cancelSiteKey?: string;
+  ladderUpgradeKey?: string;
 }
 
 export interface ScreenProjection {
   x: number;
   y: number;
   visible: boolean;
+}
+
+export interface PopulationSnapshot {
+  total: number;
+  cap: number;
+  idle: number;
+  building: number;
+  working: number;
+  fleeing: number;
+}
+
+export interface YieldPopupEvent {
+  id: number;
+  coord: GridCoord;
+  text: string;
+  color: string;
 }

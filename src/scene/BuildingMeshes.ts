@@ -42,32 +42,44 @@ export interface BuiltCellVisual {
   root: THREE.Group;
   modelGroup: THREE.Group;
   scaffoldGroup?: THREE.Group;
+  ladderGroup?: THREE.Group;
+  constructionScaffold: THREE.Group;
+  windowMaterials: Array<{ mat: THREE.MeshStandardMaterial; targetIntensity: number }>;
   stressBox: THREE.LineSegments;
   stressFill: THREE.Mesh;
   floodRing: THREE.Mesh;
   anchorDir?: CardinalDir;
 }
 
+interface BuiltGeomResult {
+  group: THREE.Group;
+  scaffoldGroup?: THREE.Group;
+  ladderGroup?: THREE.Group;
+  windowMaterials?: Array<{ mat: THREE.MeshStandardMaterial; targetIntensity: number }>;
+}
+
 export function createBuildingGeometryGroup(
   type: BuildableType,
   variant = 0,
   anchorDir: CardinalDir = 'nx'
-): { group: THREE.Group; scaffoldGroup?: THREE.Group } {
+): BuiltGeomResult {
   switch (type) {
     case 'platform':
       return createPlatformMesh();
+    case 'ladder':
+      return { group: createLadderMesh() };
     case 'strut':
       return { group: createStrutMesh(anchorDir) };
     case 'shack':
-      return { group: createScrapShackMesh() };
+      return createScrapShackMesh();
     case 'container':
-      return { group: createContainerMesh(variant) };
+      return createContainerMesh(variant);
     case 'collector':
-      return { group: createWaterCollectorMesh() };
+      return createWaterCollectorMesh();
   }
 }
 
-function createPlatformMesh(): { group: THREE.Group; scaffoldGroup: THREE.Group } {
+function createPlatformMesh(): BuiltGeomResult {
   const group = new THREE.Group();
   const wood = stdMat(PALETTE.driftwood, 0.9);
   const woodDark = stdMat(PALETTE.driftwoodDark, 0.94);
@@ -176,7 +188,84 @@ function createPlatformMesh(): { group: THREE.Group; scaffoldGroup: THREE.Group 
   }
   group.add(scaffoldGroup);
 
-  return { group, scaffoldGroup };
+  // Toggleable vertical access ladder rising along the front-left edge up to next floor
+  const ladderGroup = new THREE.Group();
+  ladderGroup.visible = false;
+  const ladRailMat = stdMat(PALETTE.ironDark, 0.58, 0.58);
+  const ladRungMat = stdMat(0xf2c14e, 0.65, 0.2);
+  ladderGroup.position.set(-0.55, 0.22, half - 0.14);
+  for (const sx of [-0.24, 0.24]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.06, FLOOR_HEIGHT + 0.08, 0.08), ladRailMat);
+    rail.position.set(sx, (FLOOR_HEIGHT - 0.1) * 0.5, 0);
+    rail.castShadow = true;
+    ladderGroup.add(rail);
+  }
+  for (let i = 0; i < 7; i++) {
+    const rung = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.05, 0.06), ladRungMat);
+    rung.position.set(0, 0.14 + i * 0.29, 0.02);
+    ladderGroup.add(rung);
+  }
+  group.add(ladderGroup);
+
+  return { group, scaffoldGroup, ladderGroup };
+}
+
+function createLadderMesh(): THREE.Group {
+  const group = new THREE.Group();
+  const wood = stdMat(PALETTE.driftwood, 0.9);
+  const woodDark = stdMat(PALETTE.driftwoodDark, 0.94);
+  const iron = stdMat(PALETTE.ironDark, 0.6, 0.6);
+  const rungMat = stdMat(0xf2c14e, 0.64, 0.18);
+  const half = CELL_SIZE * 0.5;
+
+  // Compact bottom landing deck
+  const base = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE - 0.3, 0.14, CELL_SIZE - 0.3), woodDark);
+  base.position.y = 0.07;
+  base.castShadow = true;
+  base.receiveShadow = true;
+  group.add(base);
+
+  // Corner timber tower posts supporting the vertical ladder
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.13, FLOOR_HEIGHT - 0.08, 0.13), wood);
+      post.position.set(sx * (half - 0.26), FLOOR_HEIGHT * 0.5, sz * (half - 0.26));
+      post.castShadow = true;
+      group.add(post);
+    }
+  }
+
+  // Top landing rim frame & wooden step-off plank
+  for (const sx of [-1, 1]) {
+    const topX = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, CELL_SIZE - 0.42), woodDark);
+    topX.position.set(sx * (half - 0.26), FLOOR_HEIGHT - 0.06, 0);
+    group.add(topX);
+  }
+  for (const sz of [-1, 1]) {
+    const topZ = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE - 0.42, 0.12, 0.12), woodDark);
+    topZ.position.set(0, FLOOR_HEIGHT - 0.06, sz * (half - 0.26));
+    group.add(topZ);
+  }
+  const stepDeck = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE - 0.55, 0.08, 0.72), wood);
+  stepDeck.position.set(0, FLOOR_HEIGHT - 0.04, -0.45);
+  stepDeck.receiveShadow = true;
+  group.add(stepDeck);
+
+  // Central high-visibility yellow-rung ladder rising from floor to next deck
+  for (const sx of [-0.32, 0.32]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, FLOOR_HEIGHT + 0.14, 0.09), iron);
+    rail.position.set(sx, FLOOR_HEIGHT * 0.5 + 0.02, 0.18);
+    rail.castShadow = true;
+    group.add(rail);
+  }
+  for (let i = 0; i < 7; i++) {
+    const rung = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.06, 0.07), rungMat);
+    rung.position.set(0, 0.2 + i * 0.285, 0.2);
+    rung.castShadow = true;
+    group.add(rung);
+  }
+
+  return group;
 }
 
 function createStrutMesh(anchorDir: CardinalDir): THREE.Group {
@@ -259,7 +348,7 @@ function createStrutMesh(anchorDir: CardinalDir): THREE.Group {
   return group;
 }
 
-function createScrapShackMesh(): THREE.Group {
+function createScrapShackMesh(): BuiltGeomResult {
   const group = new THREE.Group();
   const wood = stdMat(PALETTE.driftwood, 0.9);
   const woodDark = stdMat(PALETTE.driftwoodDark, 0.94);
@@ -362,10 +451,13 @@ function createScrapShackMesh(): THREE.Group {
     group.add(winGroup);
   }
 
-  return group;
+  return {
+    group,
+    windowMaterials: [{ mat: windowGlow, targetIntensity: 1.85 }],
+  };
 }
 
-function createContainerMesh(variant: number): THREE.Group {
+function createContainerMesh(variant: number): BuiltGeomResult {
   const group = new THREE.Group();
   const isRed = variant % 2 === 0;
   const primary = stdMat(isRed ? PALETTE.rustRed : PALETTE.seaGreen, 0.78, 0.36);
@@ -438,10 +530,13 @@ function createContainerMesh(variant: number): THREE.Group {
   patch.position.set(0.52, h + 0.11, 0.18);
   group.add(patch);
 
-  return group;
+  return {
+    group,
+    windowMaterials: [{ mat: windowGlow, targetIntensity: 1.7 }],
+  };
 }
 
-function createWaterCollectorMesh(): THREE.Group {
+function createWaterCollectorMesh(): BuiltGeomResult {
   const group = new THREE.Group();
   const wood = stdMat(PALETTE.driftwood, 0.9);
   const woodDark = stdMat(PALETTE.driftwoodDark, 0.94);
@@ -520,7 +615,61 @@ function createWaterCollectorMesh(): THREE.Group {
   gauge.position.set(0, 0.52, 0.45);
   group.add(gauge);
 
-  return group;
+  return {
+    group,
+    windowMaterials: [{ mat: waterGlow, targetIntensity: 0.75 }],
+  };
+}
+
+function createConstructionScaffold(): THREE.Group {
+  const scaffold = new THREE.Group();
+  const poleMat = stdMat(PALETTE.driftwoodLight, 0.9);
+  const crossMat = stdMat(0xf2c14e, 0.72, 0.15);
+  const ghostMat = new THREE.MeshBasicMaterial({
+    color: PALETTE.cyanHolo,
+    transparent: true,
+    opacity: 0.14,
+    depthWrite: false,
+    wireframe: true,
+  });
+
+  const half = CELL_SIZE * 0.5 - 0.1;
+  // 4 corner timber scaffold poles
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const pole = new THREE.Mesh(
+        new THREE.BoxGeometry(0.11, FLOOR_HEIGHT + 0.16, 0.11),
+        poleMat
+      );
+      pole.position.set(sx * half, FLOOR_HEIGHT * 0.5 + 0.04, sz * half);
+      scaffold.add(pole);
+    }
+  }
+
+  // Yellow construction tape / crossbars on top & mid band
+  for (const sy of [0.65, FLOOR_HEIGHT - 0.14]) {
+    for (const sz of [-half, half]) {
+      const barX = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE - 0.2, 0.07, 0.07), crossMat);
+      barX.position.set(0, sy, sz);
+      scaffold.add(barX);
+    }
+    for (const sx of [-half, half]) {
+      const barZ = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, CELL_SIZE - 0.2), crossMat);
+      barZ.position.set(sx, sy, 0);
+      scaffold.add(barZ);
+    }
+  }
+
+  // Translucent cyan wireframe blueprint core
+  const blueprint = new THREE.Mesh(
+    new THREE.BoxGeometry(CELL_SIZE - 0.24, FLOOR_HEIGHT - 0.18, CELL_SIZE - 0.24),
+    ghostMat
+  );
+  blueprint.position.y = FLOOR_HEIGHT * 0.5;
+  scaffold.add(blueprint);
+
+  scaffold.visible = false;
+  return scaffold;
 }
 
 export function createBuiltCellVisual(
@@ -540,6 +689,16 @@ export function createBuiltCellVisual(
     obj.userData.cellKey = cell.key;
   });
   root.add(built.group);
+
+  const constructionScaffold = createConstructionScaffold();
+  constructionScaffold.traverse((obj) => {
+    obj.userData.cellKey = cell.key;
+  });
+  root.add(constructionScaffold);
+
+  if (built.ladderGroup) {
+    built.ladderGroup.visible = Boolean(cell.hasLadder);
+  }
 
   // Stress wireframe border
   const boxGeo = new THREE.BoxGeometry(CELL_SIZE - 0.02, FLOOR_HEIGHT - 0.04, CELL_SIZE - 0.02);
@@ -591,11 +750,56 @@ export function createBuiltCellVisual(
     root,
     modelGroup: built.group,
     scaffoldGroup: built.scaffoldGroup,
+    ladderGroup: built.ladderGroup,
+    constructionScaffold,
+    windowMaterials: built.windowMaterials ?? [],
     stressBox,
     stressFill,
     floodRing,
     anchorDir: cell.strutAnchorDir,
   };
+}
+
+export function updateConstructionVisual(
+  visual: BuiltCellVisual,
+  cell: GridCell,
+  elapsed: number
+): void {
+  if (visual.ladderGroup) {
+    visual.ladderGroup.visible = Boolean(cell.hasLadder) && cell.status === 'completed';
+  }
+
+  if (cell.status === 'constructing') {
+    visual.constructionScaffold.visible = true;
+    const scaleY = Math.max(0.08, Math.min(1, cell.progress));
+    visual.modelGroup.scale.set(1, scaleY, 1);
+    for (const w of visual.windowMaterials) {
+      w.mat.emissiveIntensity = 0;
+    }
+    return;
+  }
+
+  visual.constructionScaffold.visible = false;
+
+  // Completion bounce + warm window light-up animation
+  if (cell.completedAt !== undefined) {
+    const age = elapsed - cell.completedAt;
+    if (age >= 0 && age < 0.36) {
+      const t = age / 0.36;
+      const s = t < 0.55 ? 0.88 + (t / 0.55) * 0.22 : 1.1 - ((t - 0.55) / 0.45) * 0.1;
+      visual.modelGroup.scale.set(s, s, s);
+      const glowFactor = Math.min(1, age / 0.28);
+      for (const w of visual.windowMaterials) {
+        w.mat.emissiveIntensity = w.targetIntensity * glowFactor;
+      }
+      return;
+    }
+  }
+
+  visual.modelGroup.scale.set(1, 1, 1);
+  for (const w of visual.windowMaterials) {
+    w.mat.emissiveIntensity = w.targetIntensity;
+  }
 }
 
 export function applyStressVisual(

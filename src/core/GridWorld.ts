@@ -1,5 +1,12 @@
 import { GRID_MAX, GRID_MIN, MAX_FLOOR, MIN_FLOOR } from '../config/constants';
-import type { BuildingType, CardinalDir, GridCell, GridCoord, StructuralNodeResult } from '../types/game';
+import type {
+  BuildingType,
+  CardinalDir,
+  ConstructionStatus,
+  GridCell,
+  GridCoord,
+  StructuralNodeResult,
+} from '../types/game';
 
 export const CARDINAL_OFFSETS: ReadonlyArray<{ dir: CardinalDir; dx: number; dz: number }> = [
   { dir: 'nx', dx: -1, dz: 0 },
@@ -7,6 +14,13 @@ export const CARDINAL_OFFSETS: ReadonlyArray<{ dir: CardinalDir; dx: number; dz:
   { dir: 'nz', dx: 0, dz: -1 },
   { dir: 'pz', dx: 0, dz: 1 },
 ];
+
+export interface SetCellOptions {
+  status?: ConstructionStatus;
+  progress?: number;
+  hasLadder?: boolean;
+  completedAt?: number;
+}
 
 export function coordKey(coord: GridCoord): string {
   return `${coord.x},${coord.y},${coord.z}`;
@@ -51,8 +65,9 @@ export class GridWorld {
     this.setCell({ x: 1, y: 2, z: 0 }, 'ruin', undefined, 0);
     this.setCell({ x: 0, y: 2, z: 1 }, 'ruin', undefined, 0);
 
-    // Atmospheric starter outpost atop the core (all stable on frame 1)
-    this.setCell({ x: 1, y: 2, z: 1 }, 'platform', undefined, 0);
+    // Atmospheric starter outpost atop the core (all completed & connected on frame 1)
+    // Built-in ladder on F2 terrace (1,2,1) connects F2 up to F3 landing (1,3,1)
+    this.setCell({ x: 1, y: 2, z: 1 }, 'platform', undefined, 0, { hasLadder: true });
     this.setCell({ x: 0, y: 3, z: 0 }, 'shack', undefined, 0);
     this.setCell({ x: 1, y: 3, z: 0 }, 'collector', undefined, 0);
     this.setCell({ x: 0, y: 3, z: 1 }, 'container', undefined, 0);
@@ -92,9 +107,12 @@ export class GridWorld {
     coord: GridCoord,
     type: BuildingType,
     strutAnchorDir?: CardinalDir,
-    placedAt = performance.now()
+    placedAt = performance.now(),
+    options?: SetCellOptions
   ): GridCell {
     const key = coordKey(coord);
+    const status = options?.status ?? 'completed';
+    const progress = options?.progress ?? (status === 'completed' ? 1 : 0);
     const cell: GridCell = {
       key,
       coord: { ...coord },
@@ -104,6 +122,11 @@ export class GridWorld {
       overloadTimer: 0,
       flooded: false,
       placedAt,
+      status,
+      progress,
+      hasLadder: options?.hasLadder ?? (type === 'ladder' ? true : false),
+      reachable: true,
+      completedAt: options?.completedAt,
     };
     this.cells.set(key, cell);
     return cell;

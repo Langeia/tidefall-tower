@@ -7,7 +7,7 @@ import {
   TIDE_BASE_Y,
   TIDE_PERIOD_SECONDS,
 } from '../config/constants';
-import type { ResourcePool, TideState, WeatherKind } from '../types/game';
+import type { ResourcePool, TideState, WeatherKind, YieldPopupEvent } from '../types/game';
 import type { GridWorld } from './GridWorld';
 
 const WEATHER_CYCLE: WeatherKind[] = ['storm', 'rain', 'mist'];
@@ -18,8 +18,13 @@ export class EconomyAndTide {
   public day = 1;
   private productionTimer = 0;
   private prevWaterY = TIDE_BASE_Y + TIDE_AMPLITUDE * Math.sin(INITIAL_TIDE_PHASE - Math.PI / 2);
+  private nextPopupId = 1;
 
-  public update(dt: number, world: GridWorld): { tide: TideState; produced: boolean } {
+  public update(
+    dt: number,
+    world: GridWorld,
+    staffedKeys?: Set<string>
+  ): { tide: TideState; produced: boolean; yields: YieldPopupEvent[] } {
     const prevCycle = Math.floor(this.tidePhase / (Math.PI * 2));
     this.tidePhase += (dt / TIDE_PERIOD_SECONDS) * Math.PI * 2;
     const newCycle = Math.floor(this.tidePhase / (Math.PI * 2));
@@ -31,13 +36,14 @@ export class EconomyAndTide {
 
     this.productionTimer += dt;
     let produced = false;
+    let yields: YieldPopupEvent[] = [];
     if (this.productionTimer >= PRODUCTION_INTERVAL_SECONDS) {
       this.productionTimer -= PRODUCTION_INTERVAL_SECONDS;
-      this.collectProduction(world, tide.weather);
+      yields = this.collectProduction(world, tide.weather, staffedKeys);
       produced = true;
     }
 
-    return { tide, produced };
+    return { tide, produced, yields };
   }
 
   public syncFloodState(world: GridWorld): TideState {
@@ -76,7 +82,6 @@ export class EconomyAndTide {
 
   public setTideNormalized(t: number, world: GridWorld): TideState {
     const clamped = Math.max(0, Math.min(1, t));
-    // sin(phase - PI/2) = 2*clamped - 1  =>  phase = asin(2*clamped - 1) + PI/2
     const phase = Math.asin(clamped * 2 - 1) + Math.PI / 2;
     this.tidePhase = phase;
     return this.syncFloodState(world);
@@ -86,22 +91,54 @@ export class EconomyAndTide {
     return this.prevWaterY;
   }
 
-  private collectProduction(world: GridWorld, weather: WeatherKind): void {
+  private collectProduction(
+    world: GridWorld,
+    weather: WeatherKind,
+    staffedKeys?: Set<string>
+  ): YieldPopupEvent[] {
     // Base salvage from the core concrete ruin
     this.resources.wood += 1;
     this.resources.scrap += 1;
 
+    const yields: YieldPopupEvent[] = [];
+
     for (const cell of world.getPlayerCells()) {
-      if (cell.flooded) continue;
+      if (cell.status !== 'completed' || cell.flooded || !cell.reachable) continue;
+      if (staffedKeys && !staffedKeys.has(cell.key)) continue;
+
       const spec = BUILDING_SPECS[cell.type];
       if (!spec.production) continue;
-      this.resources.wood += spec.production.wood ?? 0;
-      this.resources.scrap += spec.production.scrap ?? 0;
-      this.resources.food += spec.production.food ?? 0;
-      this.resources.water += spec.production.water ?? 0;
-      if (cell.type === 'collector' && weather === 'storm') {
-        this.resources.water += 1;
+
+      const parts: string[] = [];
+      if (spec.production.wood) {
+        this.resources.wood += spec.production.wood;
+        parts.push(`+${spec.production.wood}木`);
+      }
+      if (spec.production.scrap) {
+        this.resources.scrap += spec.production.scrap;
+        parts.push(`+${spec.production.scrap}铁`);
+      }
+      if (spec.production.food) {
+        this.resources.food += spec.production.food;
+        parts.push(`+${spec.production.food}食`);
+      }
+      if (spec.production.water) {
+        const extra = cell.type === 'collector' && weather === 'storm' ? 1 : 0;
+        const amt = spec.production.water + extra;
+        this.resources.water += amt;
+        parts.push(`+${amt}水`);
+      }
+
+      if (parts.length > 0) {
+        yields.push({
+          id: this.nextPopupId++,
+          coord: { ...cell.coord },
+          text: parts.join(' '),
+          color: spec.accentColor,
+        });
       }
     }
+
+    return yields;
   }
 }

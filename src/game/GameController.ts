@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { SoundEngine } from '../audio/SoundEngine';
 import {
   BUILDING_SPECS,
   canAfford,
+  getCancelRefundCost,
   getRefundCost,
   spendResources,
 } from '../config/buildings';
@@ -12,48 +14,82 @@ import {
 } from '../config/constants';
 import { EconomyAndTide } from '../core/EconomyAndTide';
 import { coordKey, GridWorld, inBounds } from '../core/GridWorld';
+import { evaluateReachability } from '../core/Pathfinding';
 import { sameCoord, StructuralEngine } from '../core/StructuralEngine';
+import { SurvivorSystem } from '../core/SurvivorSystem';
 import { InputController } from '../interaction/InputController';
 import {
   applyStressVisual,
   createBuiltCellVisual,
   createHoloPreviewGroup,
+  updateConstructionVisual,
   type BuiltCellVisual,
 } from '../scene/BuildingMeshes';
 import { CollapseSystem } from '../scene/CollapseSystem';
+import { EffectsSystem } from '../scene/EffectsSystem';
 import { FloorGridOverlay } from '../scene/FloorGridOverlay';
 import { OceanSystem } from '../scene/OceanSystem';
 import { RuinFoundation } from '../scene/RuinFoundation';
 import { SceneManager, type RenderMode } from '../scene/SceneManager';
+import { SurvivorRenderer } from '../scene/SurvivorRenderer';
 import { WeatherSystem } from '../scene/WeatherSystem';
 import type {
   BuildableType,
   GridCoord,
   PendingPreview,
+  PopulationSnapshot,
   ScreenProjection,
   StructuralNodeResult,
   TideState,
   ToolType,
+  YieldPopupEvent,
 } from '../types/game';
 import { hideErrorBanner, showErrorBanner } from '../ui/ErrorBanner';
-import { HudController, type OverloadBadgeItem, type StressPillItem } from '../ui/HudController';
+import {
+  HudController,
+  type ConstructionBadgeItem,
+  type OverloadBadgeItem,
+  type StressPillItem,
+  type UnreachableBadgeItem,
+  type YieldBadgeItem,
+} from '../ui/HudController';
+
+interface ActiveYieldPopup {
+  event: YieldPopupEvent;
+  age: number;
+  maxAge: number;
+}
 
 export interface TidefallDebugHandle {
   getState: () => {
     activeFloor: number;
     selectedTool: ToolType;
     stressViewOn: boolean;
+    muted: boolean;
     renderMode: RenderMode | 'unavailable';
     rendererInfo: string;
     resources: { wood: number; scrap: number; food: number; water: number };
+    population: PopulationSnapshot;
     tide: TideState;
     collapseCount: number;
     fallingDebrisCount: number;
     preview: PendingPreview | null;
+    survivors: Array<{
+      id: number;
+      role: string;
+      state: string;
+      coord: GridCoord;
+      isClimbing: boolean;
+      targetCellKey: string | null;
+    }>;
     cells: Array<{
       key: string;
       coord: GridCoord;
       type: string;
+      status: string;
+      progress: number;
+      reachable: boolean;
+      hasLadder: boolean;
       flooded: boolean;
       overloadTimer: number;
       stressRatio: number;
@@ -72,6 +108,8 @@ export class GameController {
   private readonly world = new GridWorld(true);
   private readonly engine = new StructuralEngine();
   private readonly economy = new EconomyAndTide();
+  private readonly survivors = new SurvivorSystem(this.world);
+  private readonly sound = new SoundEngine();
 
   private sceneMgr: SceneManager | null = null;
   private ocean: OceanSystem | null = null;
@@ -79,6 +117,8 @@ export class GameController {
   private ruin: RuinFoundation | null = null;
   private floorOverlay: FloorGridOverlay | null = null;
   private collapseSystem: CollapseSystem | null = null;
+  private effects: EffectsSystem | null = null;
+  private survivorRenderer: SurvivorRenderer | null = null;
   private readonly buildingsGroup = new THREE.Group();
 
   private readonly hud: HudController;
@@ -86,6 +126,8 @@ export class GameController {
 
   private readonly visuals = new Map<string, BuiltCellVisual>();
   private evalMap = new Map<string, StructuralNodeResult>();
+  private reachableWalkable = new Set<string>();
+  private readonly yieldPopups: ActiveYieldPopup[] = [];
 
   private activeFloor = 2;
   private selectedTool: ToolType = 'platform';
@@ -109,17 +151,21 @@ export class GameController {
       onSelectFloor: (f) => this.setActiveFloor(f),
       onSelectTool: (t) => this.setTool(t),
       onToggleStressView: () => this.toggleStressView(),
+      onToggleMute: () => this.toggleMute(),
       onResetCamera: () => this.resetCamera(),
       onConfirmPreview: () => this.confirmPreview(),
       onCancelPreview: () => this.clearPreview(),
+      onCancelConstruction: (key) => this.cancelConstruction(key),
     });
 
     this.recomputeStructure();
     this.currentTide = this.economy.syncFloodState(this.world);
     this.hud.updateResources(this.economy.resources);
+    this.hud.updatePopulation(this.survivors.getPopulationSnapshot(this.world));
     this.hud.updateTide(this.currentTide);
     this.hud.updateToolSelection(this.selectedTool);
     this.hud.updateStressToggle(this.stressViewOn);
+    this.hud.updateMuteToggle(this.sound.isMuted());
     this.syncFloorHud();
 
     // 2. Safely initialize Three.js / WebGL world (auto-downgrades on SwiftShader/software GL)
@@ -139,11 +185,15 @@ export class GameController {
       this.ruin = new RuinFoundation();
       this.floorOverlay = new FloorGridOverlay();
       this.collapseSystem = new CollapseSystem();
+      this.effects = new EffectsSystem();
+      this.survivorRenderer = new SurvivorRenderer();
 
       sceneMgr.scene.add(this.ocean.group);
       sceneMgr.scene.add(this.weather.group);
       sceneMgr.scene.add(this.ruin.group);
       sceneMgr.scene.add(this.buildingsGroup);
+      sceneMgr.scene.add(this.survivorRenderer.group);
+      sceneMgr.scene.add(this.effects.group);
       sceneMgr.scene.add(this.floorOverlay.group);
       sceneMgr.scene.add(this.collapseSystem.group);
 
@@ -159,6 +209,7 @@ export class GameController {
       this.rebuildAllVisuals();
       this.floorOverlay.setFloor(this.activeFloor);
       this.refreshGridHints();
+      this.survivorRenderer.sync(this.survivors.agents);
       sceneMgr.focusFloor(this.activeFloor);
 
       this.lastTime = performance.now();
@@ -194,15 +245,22 @@ export class GameController {
 
   private updateScaffolds(): void {
     for (const [key, visual] of this.visuals.entries()) {
-      if (!visual.scaffoldGroup) continue;
       const cell = this.world.getCellByKey(key);
       if (!cell) continue;
-      visual.scaffoldGroup.visible = this.world.hasCellAbove(cell.coord);
+      if (visual.scaffoldGroup) {
+        visual.scaffoldGroup.visible =
+          cell.status === 'completed' && this.world.hasCellAbove(cell.coord);
+      }
+      if (visual.ladderGroup) {
+        visual.ladderGroup.visible =
+          cell.status === 'completed' && Boolean(cell.hasLadder);
+      }
     }
   }
 
   private recomputeStructure(): void {
     this.evalMap = this.engine.evaluate(this.world);
+    this.reachableWalkable = evaluateReachability(this.world);
     for (const cell of this.world.getPlayerCells()) {
       const res = this.evalMap.get(cell.key);
       if (!res || res.level !== 'overload') {
@@ -234,10 +292,14 @@ export class GameController {
       this.activeFloor,
       this.selectedTool
     );
-    this.floorOverlay.updateHints(coords, this.selectedTool === 'strut');
+    this.floorOverlay.updateHints(
+      coords,
+      this.selectedTool === 'strut' || this.selectedTool === 'ladder'
+    );
   }
 
   public setActiveFloor(floor: number): void {
+    this.sound.unlock();
     if (floor === this.activeFloor) return;
     this.activeFloor = floor;
     this.clearPreview();
@@ -248,6 +310,7 @@ export class GameController {
   }
 
   public setTool(tool: ToolType): void {
+    this.sound.unlock();
     this.selectedTool = tool;
     this.clearPreview();
     this.hud.updateToolSelection(tool);
@@ -255,6 +318,7 @@ export class GameController {
   }
 
   public toggleStressView(): void {
+    this.sound.unlock();
     this.stressViewOn = !this.stressViewOn;
     this.hud.updateStressToggle(this.stressViewOn);
     this.hud.showToast(
@@ -263,7 +327,14 @@ export class GameController {
     );
   }
 
+  public toggleMute(): void {
+    const muted = this.sound.toggleMute();
+    this.hud.updateMuteToggle(muted);
+    this.hud.showToast(muted ? '已静音' : '已开启音效', 'info');
+  }
+
   public resetCamera(): void {
+    this.sound.unlock();
     if (!this.sceneMgr) {
       this.hud.showToast('3D 视图不可用', 'warn');
       return;
@@ -273,6 +344,7 @@ export class GameController {
   }
 
   private handleTapBuildCell(coord: GridCoord): void {
+    this.sound.unlock();
     if (this.selectedTool === 'demolish') return;
     if (!inBounds(coord)) {
       this.clearPreview();
@@ -288,8 +360,39 @@ export class GameController {
       return;
     }
 
-    if (this.world.hasCell(coord)) {
-      const existing = this.world.getCell(coord)!;
+    const existing = this.world.getCell(coord);
+    if (existing) {
+      if (existing.status === 'constructing') {
+        this.setPreview({
+          coord: { ...existing.coord },
+          tool: this.selectedTool,
+          cancelSiteKey: existing.key,
+        });
+        return;
+      }
+
+      if (
+        this.selectedTool === 'ladder' &&
+        existing.type === 'platform' &&
+        existing.status === 'completed' &&
+        !existing.hasLadder
+      ) {
+        const evaluation = this.engine.simulatePlacement(this.world, coord, 'ladder');
+        const affordable = canAfford(this.economy.resources, BUILDING_SPECS.ladder.cost);
+        evaluation.affordable = affordable;
+        if (!affordable) {
+          evaluation.reason = '资源不足（需木3）';
+          evaluation.previewTone = 'red';
+        }
+        this.setPreview({
+          coord: { ...existing.coord },
+          tool: 'ladder',
+          evaluation,
+          ladderUpgradeKey: existing.key,
+        });
+        return;
+      }
+
       if (existing.type === 'ruin') {
         this.hud.showToast('此处为永久混凝土废墟核心', 'info');
       } else {
@@ -315,9 +418,15 @@ export class GameController {
   }
 
   private handleTapDemolishCell(key: string): void {
+    this.sound.unlock();
     const cell = this.world.getCellByKey(key);
     if (!cell || cell.type === 'ruin') {
       this.clearPreview();
+      return;
+    }
+
+    if (cell.status === 'constructing') {
+      this.cancelConstruction(key);
       return;
     }
 
@@ -341,7 +450,12 @@ export class GameController {
     this.clearPreview();
     this.pendingPreview = preview;
 
-    if (this.sceneMgr && preview.tool !== 'demolish' && preview.evaluation) {
+    if (
+      this.sceneMgr &&
+      !preview.cancelSiteKey &&
+      preview.tool !== 'demolish' &&
+      preview.evaluation
+    ) {
       const mesh = createHoloPreviewGroup(
         preview.tool,
         preview.evaluation.previewTone,
@@ -373,9 +487,42 @@ export class GameController {
     }
   }
 
+  public cancelConstruction(key: string): void {
+    const cell = this.world.getCellByKey(key);
+    if (!cell || cell.status !== 'constructing') return;
+
+    const refund = getCancelRefundCost(cell.type);
+    this.economy.resources.wood += refund.wood ?? 0;
+    this.economy.resources.scrap += refund.scrap ?? 0;
+    this.economy.resources.food += refund.food ?? 0;
+    this.economy.resources.water += refund.water ?? 0;
+    this.hud.updateResources(this.economy.resources);
+
+    this.survivors.releaseTarget(key);
+    this.world.removeCell(key);
+    const visual = this.visuals.get(key);
+    if (visual) {
+      this.visuals.delete(key);
+      this.buildingsGroup.remove(visual.root);
+    }
+
+    this.clearPreview();
+    this.updateScaffolds();
+    this.recomputeStructure();
+    this.refreshGridHints();
+    this.sound.playCancel();
+    this.hud.showToast(`已取消施工并返还80%材料（木+${refund.wood ?? 0} 铁+${refund.scrap ?? 0}）`, 'info');
+  }
+
   public confirmPreview(): void {
+    this.sound.unlock();
     if (!this.pendingPreview) return;
     const preview = this.pendingPreview;
+
+    if (preview.cancelSiteKey) {
+      this.cancelConstruction(preview.cancelSiteKey);
+      return;
+    }
 
     if (preview.tool === 'demolish' && preview.demolishKey) {
       const target = this.world.getCellByKey(preview.demolishKey);
@@ -413,11 +560,31 @@ export class GameController {
     spendResources(this.economy.resources, spec.cost);
     this.hud.updateResources(this.economy.resources);
 
+    // Upgrade existing completed platform with an edge ladder immediately
+    if (evalRes.ladderUpgradeKey) {
+      const target = this.world.getCellByKey(evalRes.ladderUpgradeKey);
+      if (target) {
+        target.hasLadder = true;
+        target.completedAt = this.elapsed;
+        this.updateScaffolds();
+        this.recomputeStructure();
+        this.refreshGridHints();
+        const wp = gridToWorld(target.coord);
+        this.effects?.spawnCompleteBurst(new THREE.Vector3(wp.x, wp.y, wp.z));
+        this.sound.playBuildComplete();
+        this.hud.showToast('已为平台架设梯子，上下楼层已连通！', 'good');
+      }
+      this.clearPreview();
+      return;
+    }
+
+    // Phase 2A: start as under-construction scaffold waiting for workers
     const cell = this.world.setCell(
       preview.coord,
       type,
       evalRes.strutAnchorDir,
-      this.elapsed
+      this.elapsed,
+      { status: 'constructing', progress: 0 }
     );
     this.spawnVisualForCell(cell.key);
     this.updateScaffolds();
@@ -426,13 +593,16 @@ export class GameController {
     this.hud.updateTide(this.currentTide);
     this.clearPreview();
     this.refreshGridHints();
+    this.sound.playPlaceScaffold();
 
-    if (evalRes.relievesOverload) {
-      this.hud.showToast('斜撑已锚固，结构过载已解除！', 'good');
+    if (!cell.reachable) {
+      this.hud.showToast('工地已搭设，但无通道！请铺设平台或梯子', 'warn');
+    } else if (evalRes.relievesOverload) {
+      this.hud.showToast('斜撑工地已立项，工人正赶去加固！', 'good');
     } else if (evalRes.willOverload) {
       this.hud.showToast('警告：悬挑过载，5秒内需加斜撑！', 'warn');
     } else {
-      this.hud.showToast(`已建造 ${spec.label}`, 'info');
+      this.hud.showToast(`已立项 ${spec.label}，工人正在前往施工`, 'info');
     }
   }
 
@@ -440,6 +610,12 @@ export class GameController {
     if (keys.length === 0) return;
 
     const nonDemolished = fromDemolish ? keys.length - 1 : keys.length;
+    const fellCount = this.survivors.handleCollapse(keys, {
+      onSurvivorFell: () => {
+        this.hud.showToast('有幸存者随坍塌落水！', 'warn');
+      },
+    });
+
     keys.forEach((key, idx) => {
       const removed = this.world.removeCell(key);
       if (!removed) return;
@@ -449,6 +625,7 @@ export class GameController {
         visual.stressBox.visible = false;
         visual.stressFill.visible = false;
         visual.floodRing.visible = false;
+        visual.constructionScaffold.visible = false;
         this.collapseSystem?.launch(visual.root, idx * 0.15);
       }
       this.collapseCount++;
@@ -458,8 +635,11 @@ export class GameController {
     this.recomputeStructure();
     this.refreshGridHints();
     this.sceneMgr?.triggerShake(fromDemolish && nonDemolished === 0 ? 0.12 : 0.28);
+    this.sound.playCollapse();
 
-    if (fromDemolish && nonDemolished > 0) {
+    if (fellCount > 0) {
+      this.hud.showToast(`坍塌引发 ${fellCount} 名幸存者跌落海面！`, 'warn');
+    } else if (fromDemolish && nonDemolished > 0) {
       this.hud.showToast(`拆除承重节点，引发 ${nonDemolished} 处连锁坍塌！`, 'warn');
     } else if (fromDemolish) {
       this.hud.showToast('已拆除建筑并返还50%材料', 'info');
@@ -489,19 +669,33 @@ export class GameController {
         activeFloor: this.activeFloor,
         selectedTool: this.selectedTool,
         stressViewOn: this.stressViewOn,
+        muted: this.sound.isMuted(),
         renderMode: this.sceneMgr ? this.sceneMgr.renderMode : 'unavailable',
         rendererInfo: this.sceneMgr ? this.sceneMgr.rendererInfo : 'unavailable',
         resources: { ...this.economy.resources },
+        population: this.survivors.getPopulationSnapshot(this.world),
         tide: { ...this.currentTide },
         collapseCount: this.collapseCount,
         fallingDebrisCount: this.collapseSystem ? this.collapseSystem.getActiveCount() : 0,
         preview: this.pendingPreview ? { ...this.pendingPreview } : null,
+        survivors: this.survivors.agents.map((a) => ({
+          id: a.id,
+          role: a.role,
+          state: a.state,
+          coord: { ...a.coord },
+          isClimbing: a.isClimbing,
+          targetCellKey: a.targetCellKey,
+        })),
         cells: this.world.getAllCells().map((c) => {
           const ev = this.evalMap.get(c.key);
           return {
             key: c.key,
             coord: { ...c.coord },
             type: c.type,
+            status: c.status,
+            progress: Number(c.progress.toFixed(3)),
+            reachable: c.reachable,
+            hasLadder: Boolean(c.hasLadder),
             flooded: c.flooded,
             overloadTimer: c.overloadTimer,
             stressRatio: ev ? Number(ev.stressRatio.toFixed(3)) : 0,
@@ -548,7 +742,16 @@ export class GameController {
 
   private loop = (now: number): void => {
     this.rafId = requestAnimationFrame(this.loop);
-    if (!this.sceneMgr || !this.ocean || !this.weather || !this.ruin || !this.floorOverlay || !this.collapseSystem) {
+    if (
+      !this.sceneMgr ||
+      !this.ocean ||
+      !this.weather ||
+      !this.ruin ||
+      !this.floorOverlay ||
+      !this.collapseSystem ||
+      !this.effects ||
+      !this.survivorRenderer
+    ) {
       return;
     }
 
@@ -556,29 +759,73 @@ export class GameController {
     this.lastTime = now;
     this.elapsed += dt;
 
-    const econ = this.economy.update(dt, this.world);
+    // 1. Survivors AI & construction progression
+    this.survivors.update(dt, this.world, this.evalMap, this.reachableWalkable, {
+      onHammerHit: (targetCoord) => {
+        const wp = gridToWorld(targetCoord);
+        this.effects?.spawnBuildSparks(new THREE.Vector3(wp.x, wp.y, wp.z));
+        this.sound.playHammer();
+      },
+      onConstructionComplete: (cellKey) => {
+        const cell = this.world.getCellByKey(cellKey);
+        if (!cell) return;
+        cell.completedAt = this.elapsed;
+        this.updateScaffolds();
+        this.recomputeStructure();
+        this.refreshGridHints();
+        const wp = gridToWorld(cell.coord);
+        this.effects?.spawnCompleteBurst(new THREE.Vector3(wp.x, wp.y, wp.z));
+        this.sound.playBuildComplete();
+        const spec = BUILDING_SPECS[cell.type];
+        const capTip = spec.popCapBonus ? `（人口上限 +${spec.popCapBonus}）` : '';
+        this.hud.showToast(`${spec.label} 施工完成！${capTip}`, 'good');
+      },
+      onSurvivorArrived: (role) => {
+        const label = role === 'engineer' ? '工程师' : role === 'builder' ? '黄帽工人' : '水手';
+        this.hud.showToast(`新幸存者（${label}）已抵达码头！`, 'good');
+      },
+      onPanicStart: () => {
+        this.sound.playPanic();
+      },
+    });
+
+    this.hud.updatePopulation(this.survivors.getPopulationSnapshot(this.world));
+
+    // 2. Tide, weather, and staffed resource production
+    const staffedKeys = this.survivors.getStaffedCellKeys();
+    const econ = this.economy.update(dt, this.world, staffedKeys);
     this.currentTide = econ.tide;
     this.hud.updateTide(this.currentTide);
     if (econ.produced) {
       this.hud.updateResources(this.economy.resources);
+      for (const y of econ.yields) {
+        this.yieldPopups.push({ event: y, age: 0, maxAge: 1.45 });
+      }
     }
     this.hud.tickToast(dt);
 
+    // 3. Overload 5s countdown & collapse
     this.tickOverloads(dt);
 
+    // 4. Update 3D world, particles, and survivors
     this.ocean.update(dt, this.elapsed, this.currentTide.waterY);
     this.weather.update(dt, this.currentTide.weather);
     this.ruin.update(this.elapsed, this.ocean);
     this.floorOverlay.update(this.elapsed);
+    this.effects.update(dt);
     this.collapseSystem.update(dt, this.elapsed, this.ocean, this.sceneMgr);
+    this.survivorRenderer.sync(this.survivors.agents);
 
     if (this.previewMesh && this.pendingPreview) {
       const wp = gridToWorld(this.pendingPreview.coord);
       this.previewMesh.position.y = wp.y + 0.04 + Math.sin(this.elapsed * 5.0) * 0.035;
     }
 
+    // 5. Update per-cell construction/stress visuals & floating overlays
     const overloadItems: OverloadBadgeItem[] = [];
     const stressPills: StressPillItem[] = [];
+    const constructionItems: ConstructionBadgeItem[] = [];
+    const unreachableItems: UnreachableBadgeItem[] = [];
     const demolishKey =
       this.pendingPreview?.tool === 'demolish' ? this.pendingPreview.demolishKey : undefined;
 
@@ -586,14 +833,7 @@ export class GameController {
       const visual = this.visuals.get(cell.key);
       if (!visual) continue;
 
-      const age = this.elapsed - cell.placedAt;
-      if (age < 0.24 && cell.placedAt > 0) {
-        const t = age / 0.24;
-        const s = t < 0.7 ? 0.35 + (t / 0.7) * 0.72 : 1.07 - ((t - 0.7) / 0.3) * 0.07;
-        visual.modelGroup.scale.setScalar(s);
-      } else if (visual.modelGroup.scale.x !== 1) {
-        visual.modelGroup.scale.setScalar(1);
-      }
+      updateConstructionVisual(visual, cell, this.elapsed);
 
       const res = this.evalMap.get(cell.key);
       const level = res ? res.level : 'safe';
@@ -609,6 +849,17 @@ export class GameController {
       const wp = gridToWorld(cell.coord);
       const proj = this.projectWorld(wp.x, wp.y + FLOOR_HEIGHT * 0.92, wp.z);
 
+      if (cell.status === 'constructing') {
+        constructionItems.push({
+          key: cell.key,
+          proj,
+          pct: Math.round(Math.min(1, cell.progress) * 100),
+          reachable: cell.reachable,
+        });
+      } else if (!cell.reachable) {
+        unreachableItems.push({ key: cell.key, proj });
+      }
+
       if (level === 'overload' && res) {
         overloadItems.push({
           key: cell.key,
@@ -616,7 +867,7 @@ export class GameController {
           remaining: Math.max(0, OVERLOAD_COLLAPSE_SECONDS - cell.overloadTimer),
           stressPct: Math.round(res.stressRatio * 100),
         });
-      } else if (this.stressViewOn && res) {
+      } else if (this.stressViewOn && res && cell.status === 'completed') {
         stressPills.push({
           key: cell.key,
           proj,
@@ -626,7 +877,32 @@ export class GameController {
       }
     }
 
-    this.hud.updateFloatingBadges(overloadItems, stressPills, this.stressViewOn);
+    const yieldItems: YieldBadgeItem[] = [];
+    for (let i = this.yieldPopups.length - 1; i >= 0; i--) {
+      const yp = this.yieldPopups[i];
+      yp.age += dt;
+      if (yp.age >= yp.maxAge) {
+        this.yieldPopups.splice(i, 1);
+        continue;
+      }
+      const wp = gridToWorld(yp.event.coord);
+      yieldItems.push({
+        id: yp.event.id,
+        proj: this.projectWorld(wp.x, wp.y + FLOOR_HEIGHT + 0.35, wp.z),
+        text: yp.event.text,
+        color: yp.event.color,
+        progress: yp.age / yp.maxAge,
+      });
+    }
+
+    this.hud.updateFloatingBadges(
+      overloadItems,
+      stressPills,
+      this.stressViewOn,
+      constructionItems,
+      unreachableItems,
+      yieldItems
+    );
 
     if (this.pendingPreview) {
       const wp = gridToWorld(this.pendingPreview.coord);
@@ -646,6 +922,8 @@ export class GameController {
     this.ocean?.dispose();
     this.weather?.dispose();
     this.floorOverlay?.dispose();
+    this.effects?.dispose();
+    this.survivorRenderer?.dispose();
     this.sceneMgr?.dispose();
   }
 }

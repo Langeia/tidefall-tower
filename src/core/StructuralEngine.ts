@@ -220,7 +220,20 @@ export class StructuralEngine {
       };
     }
 
-    if (world.hasCell(coord)) {
+    const existing = world.getCell(coord);
+    if (existing) {
+      if (type === 'ladder' && existing.type === 'platform' && existing.status === 'completed' && !existing.hasLadder) {
+        return {
+          valid: true,
+          canPlace: true,
+          reason: '在平台上架设梯子（连通上层）',
+          previewTone: 'emerald',
+          willOverload: false,
+          relievesOverload: false,
+          projectedStressRatio: currentStressOrZero(world, existing.key),
+          ladderUpgradeKey: existing.key,
+        };
+      }
       return {
         valid: false,
         canPlace: false,
@@ -382,7 +395,18 @@ export class StructuralEngine {
     for (let x = -3; x <= 4; x++) {
       for (let z = -3; z <= 4; z++) {
         const coord: GridCoord = { x, y: floor, z };
-        if (world.hasCell(coord)) continue;
+        const existing = world.getCell(coord);
+        if (existing) {
+          if (
+            tool === 'ladder' &&
+            existing.type === 'platform' &&
+            existing.status === 'completed' &&
+            !existing.hasLadder
+          ) {
+            results.push(coord);
+          }
+          continue;
+        }
         if (tool === 'strut') {
           if (world.findBestStrutAnchorDir(coord, evalMap)) {
             results.push(coord);
@@ -431,4 +455,9 @@ export function sameCoord(a: GridCoord, b: GridCoord): boolean {
 export function clampKey(key: string): string {
   const [x, y, z] = key.split(',').map(Number);
   return coordKey({ x, y, z });
+}
+
+function currentStressOrZero(world: GridWorld, key: string): number {
+  const engine = new StructuralEngine();
+  return engine.evaluate(world).get(key)?.stressRatio ?? 0;
 }

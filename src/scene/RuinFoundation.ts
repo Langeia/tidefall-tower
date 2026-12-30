@@ -20,6 +20,7 @@ export class RuinFoundation {
     this.buildSubmergedPiers();
     this.buildRuinBlocks();
     this.buildDockAndLantern();
+    this.buildCoreStairLadder();
     this.buildBoats();
     this.buildStringLights();
   }
@@ -276,6 +277,31 @@ export class RuinFoundation {
     this.stringBulbs.push(lampBulb);
 
     this.group.add(dock);
+  }
+
+  private buildCoreStairLadder(): void {
+    const railMat = this.createMat(PALETTE.ironDark, 0.58, 0.62);
+    const rungMat = this.createMat(0xf2c14e, 0.68, 0.2);
+
+    const ladder = new THREE.Group();
+    // Bolted flush on front edge of F1 concrete ruin (1,1,1) connecting dock -> F2 terrace (1,2,1)
+    const wp = gridToWorld({ x: 1, y: 1, z: 1 });
+    ladder.position.set(wp.x + 0.55, 0.72, wp.z + CELL_SIZE * 0.5 + 0.08);
+
+    for (const sx of [-0.26, 0.26]) {
+      const rail = new THREE.Mesh(new THREE.BoxGeometry(0.06, 2.38, 0.08), railMat);
+      rail.position.set(sx, 1.18, 0);
+      rail.castShadow = true;
+      ladder.add(rail);
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const rung = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.05, 0.06), rungMat);
+      rung.position.set(0, 0.16 + i * 0.29, 0.02);
+      ladder.add(rung);
+    }
+
+    this.group.add(ladder);
   }
 
   private buildBoats(): void {

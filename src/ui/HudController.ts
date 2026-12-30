@@ -2,6 +2,7 @@ import { BUILD_ORDER, BUILDING_SPECS } from '../config/buildings';
 import { MAX_FLOOR, MIN_FLOOR } from '../config/constants';
 import type {
   PendingPreview,
+  PopulationSnapshot,
   ResourcePool,
   ScreenProjection,
   StressLevel,
@@ -14,9 +15,11 @@ export interface HudCallbacks {
   onSelectFloor: (floor: number) => void;
   onSelectTool: (tool: ToolType) => void;
   onToggleStressView: () => void;
+  onToggleMute: () => void;
   onResetCamera: () => void;
   onConfirmPreview: () => void;
   onCancelPreview: () => void;
+  onCancelConstruction: (cellKey: string) => void;
 }
 
 export interface OverloadBadgeItem {
@@ -33,6 +36,26 @@ export interface StressPillItem {
   stressPct: number;
 }
 
+export interface ConstructionBadgeItem {
+  key: string;
+  proj: ScreenProjection;
+  pct: number;
+  reachable: boolean;
+}
+
+export interface UnreachableBadgeItem {
+  key: string;
+  proj: ScreenProjection;
+}
+
+export interface YieldBadgeItem {
+  id: number;
+  proj: ScreenProjection;
+  text: string;
+  color: string;
+  progress: number; // 0..1
+}
+
 const WEATHER_LABELS = {
   storm: '暴雨',
   rain: '阵雨',
@@ -47,6 +70,7 @@ export class HudController {
   private readonly dayBadge: HTMLElement;
   private readonly tideFill: HTMLElement;
   private readonly tideLabel: HTMLElement;
+  private readonly popText: HTMLElement;
   private readonly floodBanner: HTMLElement;
   private readonly floorButtons = new Map<number, HTMLButtonElement>();
   private readonly toolButtons = new Map<ToolType, HTMLButtonElement>();
@@ -54,6 +78,7 @@ export class HudController {
   private readonly toolCost: HTMLElement;
   private readonly toolTip: HTMLElement;
   private readonly stressToggleBtn: HTMLButtonElement;
+  private readonly muteToggleBtn: HTMLButtonElement;
   private readonly overlayLayer: HTMLElement;
   private readonly previewPopover: HTMLElement;
   private readonly previewLabel: HTMLElement;
@@ -62,6 +87,9 @@ export class HudController {
 
   private readonly overloadPool = new Map<string, HTMLElement>();
   private readonly stressPool = new Map<string, HTMLElement>();
+  private readonly constructionPool = new Map<string, HTMLElement>();
+  private readonly unreachablePool = new Map<string, HTMLElement>();
+  private readonly yieldPool = new Map<number, HTMLElement>();
   private toastTimer = 0;
 
   constructor(root: HTMLElement, private readonly callbacks: HudCallbacks) {
@@ -76,13 +104,16 @@ export class HudController {
           </div>
           <div class="day-badge" id="day-badge" aria-live="polite">${ICONS.storm}<span>D1 暴雨</span></div>
         </div>
-        <div class="tide-row">
-          <span class="tide-title">${ICONS.tide}<span>潮位</span></span>
-          <div class="tide-track" role="meter" aria-label="潮汐水位" aria-valuemin="0" aria-valuemax="100">
-            <div class="tide-danger-zone" aria-hidden="true"></div>
-            <div class="tide-fill" id="tide-fill"></div>
+        <div class="hud-status-row">
+          <div class="tide-row">
+            <span class="tide-title">${ICONS.tide}<span>潮位</span></span>
+            <div class="tide-track" role="meter" aria-label="潮汐水位" aria-valuemin="0" aria-valuemax="100">
+              <div class="tide-danger-zone" aria-hidden="true"></div>
+              <div class="tide-fill" id="tide-fill"></div>
+            </div>
+            <span class="tide-label" id="tide-label">低潮 ↗</span>
           </div>
-          <span class="tide-label" id="tide-label">低潮 ↗</span>
+          <div class="pop-badge" id="pop-badge" aria-label="人口与分工">${ICONS.people}<span id="pop-text">6/9 · 闲6</span></div>
         </div>
         <div class="flood-banner" id="flood-banner" role="alert" hidden>
           ${ICONS.warning}
@@ -130,8 +161,11 @@ export class HudController {
             <p id="tool-tip" class="tool-tip">扩展落脚面，悬挑1格警戒/2格过载</p>
           </div>
           <div class="utility-actions">
+            <button type="button" class="util-btn util-icon-only" id="btn-mute" aria-pressed="false" aria-label="切换音效静音">
+              ${ICONS.soundOn}
+            </button>
             <button type="button" class="util-btn" id="btn-stress" aria-pressed="false" aria-label="受力热力图">
-              ${ICONS.stress}<span>受力图</span>
+              ${ICONS.stress}<span>受力</span>
             </button>
             <button type="button" class="util-btn" id="btn-reset" aria-label="复位视角">
               ${ICONS.reset}<span>复位</span>
@@ -176,11 +210,13 @@ export class HudController {
     this.dayBadge = root.querySelector('#day-badge')!;
     this.tideFill = root.querySelector('#tide-fill')!;
     this.tideLabel = root.querySelector('#tide-label')!;
+    this.popText = root.querySelector('#pop-text')!;
     this.floodBanner = root.querySelector('#flood-banner')!;
     this.toolTitle = root.querySelector('#tool-title')!;
     this.toolCost = root.querySelector('#tool-cost')!;
     this.toolTip = root.querySelector('#tool-tip')!;
     this.stressToggleBtn = root.querySelector('#btn-stress')!;
+    this.muteToggleBtn = root.querySelector('#btn-mute')!;
     this.overlayLayer = root.querySelector('#overlay-layer')!;
     this.previewPopover = root.querySelector('#preview-popover')!;
     this.previewLabel = root.querySelector('#preview-label')!;
@@ -200,6 +236,7 @@ export class HudController {
     });
 
     this.stressToggleBtn.addEventListener('click', () => this.callbacks.onToggleStressView());
+    this.muteToggleBtn.addEventListener('click', () => this.callbacks.onToggleMute());
     root.querySelector('#btn-reset')!.addEventListener('click', () => this.callbacks.onResetCamera());
     this.previewConfirmBtn.addEventListener('click', () => this.callbacks.onConfirmPreview());
     root.querySelector('#preview-cancel')!.addEventListener('click', () => this.callbacks.onCancelPreview());
@@ -210,6 +247,20 @@ export class HudController {
     this.resScrap.textContent = String(res.scrap);
     this.resFood.textContent = String(res.food);
     this.resWater.textContent = String(res.water);
+  }
+
+  public updatePopulation(pop: PopulationSnapshot): void {
+    if (pop.building > 0) {
+      this.popText.textContent = `${pop.total}/${pop.cap} · 建${pop.building} 闲${pop.idle}`;
+    } else {
+      this.popText.textContent = `${pop.total}/${pop.cap} · 空闲${pop.idle}`;
+    }
+  }
+
+  public updateMuteToggle(muted: boolean): void {
+    this.muteToggleBtn.classList.toggle('active', muted);
+    this.muteToggleBtn.setAttribute('aria-pressed', String(muted));
+    this.muteToggleBtn.innerHTML = muted ? ICONS.soundOff : ICONS.soundOn;
   }
 
   public updateTide(tide: TideState): void {
@@ -297,6 +348,13 @@ export class HudController {
     const clampedY = Math.max(122, Math.min(window.innerHeight - 196, proj.y - 34));
     this.previewPopover.style.transform = `translate(${clampedX}px, ${clampedY}px) translate(-50%, -100%)`;
 
+    if (preview.cancelSiteKey) {
+      this.previewLabel.textContent = '取消施工？（返还80%材料）';
+      this.previewLabel.className = 'preview-label tone-red';
+      this.previewConfirmBtn.disabled = false;
+      return;
+    }
+
     if (preview.tool === 'demolish') {
       this.previewLabel.textContent = '确认拆除？（上方悬空将坍塌）';
       this.previewLabel.className = 'preview-label tone-red';
@@ -317,9 +375,12 @@ export class HudController {
   public updateFloatingBadges(
     overloads: OverloadBadgeItem[],
     stressPills: StressPillItem[],
-    stressViewOn: boolean
+    stressViewOn: boolean,
+    constructions: ConstructionBadgeItem[] = [],
+    unreachables: UnreachableBadgeItem[] = [],
+    yieldPopups: YieldBadgeItem[] = []
   ): void {
-    // Overload badges (always shown when overloaded)
+    // 1. Overload badges (always shown when overloaded)
     const activeOverloadKeys = new Set<string>();
     for (const item of overloads) {
       if (!item.proj.visible) continue;
@@ -343,7 +404,71 @@ export class HudController {
       }
     }
 
-    // Stress % pills (shown only when Stress View is ON)
+    // 2. Construction progress pills (with cancel X button)
+    const activeBuildKeys = new Set<string>();
+    for (const item of constructions) {
+      if (!item.proj.visible) continue;
+      activeBuildKeys.add(item.key);
+      let el = this.constructionPool.get(item.key);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'build-badge';
+        el.innerHTML = `
+          <div class="build-badge-info">
+            <span class="build-badge-label"></span>
+            <div class="build-bar"><div class="build-bar-fill"></div></div>
+          </div>
+          <button type="button" class="build-cancel-btn" aria-label="取消施工返还80%">✕</button>
+        `;
+        const cancelBtn = el.querySelector('.build-cancel-btn') as HTMLButtonElement;
+        cancelBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.callbacks.onCancelConstruction(item.key);
+        });
+        this.overlayLayer.appendChild(el);
+        this.constructionPool.set(item.key, el);
+      }
+      const labelEl = el.querySelector('.build-badge-label') as HTMLElement;
+      const fillEl = el.querySelector('.build-bar-fill') as HTMLElement;
+      el.classList.toggle('no-path', !item.reachable);
+      labelEl.textContent = item.reachable ? `施工 ${item.pct}%` : `无通道（需梯子/平台）`;
+      fillEl.style.width = `${item.pct}%`;
+      const x = Math.max(82, Math.min(window.innerWidth - 142, item.proj.x));
+      const y = Math.max(114, Math.min(window.innerHeight - 178, item.proj.y - 20));
+      el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+    }
+    for (const [key, el] of this.constructionPool.entries()) {
+      if (!activeBuildKeys.has(key)) {
+        el.remove();
+        this.constructionPool.delete(key);
+      }
+    }
+
+    // 3. Unreachable badges for completed cells cut off from main tower path
+    const activeUnreachKeys = new Set<string>();
+    for (const item of unreachables) {
+      if (!item.proj.visible) continue;
+      activeUnreachKeys.add(item.key);
+      let el = this.unreachablePool.get(item.key);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'nopath-badge';
+        el.textContent = '⚠ 无通道（需梯子/平台）';
+        this.overlayLayer.appendChild(el);
+        this.unreachablePool.set(item.key, el);
+      }
+      const x = Math.max(82, Math.min(window.innerWidth - 144, item.proj.x));
+      const y = Math.max(114, Math.min(window.innerHeight - 178, item.proj.y - 16));
+      el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+    }
+    for (const [key, el] of this.unreachablePool.entries()) {
+      if (!activeUnreachKeys.has(key)) {
+        el.remove();
+        this.unreachablePool.delete(key);
+      }
+    }
+
+    // 4. Stress % pills (shown only when Stress View is ON)
     const activeStressKeys = new Set<string>();
     if (stressViewOn) {
       for (const item of stressPills) {
@@ -366,6 +491,32 @@ export class HudController {
       if (!activeStressKeys.has(key)) {
         el.remove();
         this.stressPool.delete(key);
+      }
+    }
+
+    // 5. Floating production yield popups
+    const activeYieldIds = new Set<number>();
+    for (const item of yieldPopups) {
+      if (!item.proj.visible) continue;
+      activeYieldIds.add(item.id);
+      let el = this.yieldPool.get(item.id);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'yield-popup';
+        el.style.color = item.color;
+        el.textContent = item.text;
+        this.overlayLayer.appendChild(el);
+        this.yieldPool.set(item.id, el);
+      }
+      const x = Math.max(48, Math.min(window.innerWidth - 96, item.proj.x));
+      const y = Math.max(110, Math.min(window.innerHeight - 170, item.proj.y - 12 - item.progress * 34));
+      el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+      el.style.opacity = String(Math.max(0, 1 - Math.pow(item.progress, 1.8)));
+    }
+    for (const [id, el] of this.yieldPool.entries()) {
+      if (!activeYieldIds.has(id)) {
+        el.remove();
+        this.yieldPool.delete(id);
       }
     }
   }
